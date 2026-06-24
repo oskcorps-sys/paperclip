@@ -1,0 +1,124 @@
+diff --git a/dist/server/execute.js b/dist/server/execute.js
+index e96d5c9..206f9a8 100644
+--- a/dist/server/execute.js
++++ b/dist/server/execute.js
+@@ -97,0 +98,64 @@ Address the comment, POST a reply if needed, then continue working.
++// patch 24-Jun (REG-12 v2): enrich taskTitle/taskBody from API when ctx.context is empty.
++// Aborts with errorCode="task_body_unavailable" on failure (no silent empty prompt).
++async function enrichTaskFromPaperclip(ctx, config, taskId) {
++    let paperclipApiUrl = cfgString(config.paperclipApiUrl) ||
++        process.env.PAPERCLIP_API_URL ||
++        "http://127.0.0.1:3100/api";
++    if (!paperclipApiUrl.endsWith("/api")) {
++        paperclipApiUrl = paperclipApiUrl.replace(/\/+$/, "") + "/api";
++    }
++    const authToken = ctx.authToken;
++    if (!authToken) {
++        return { error: "Cannot fetch taskBody: no authToken in ctx" };
++    }
++    const url = paperclipApiUrl + "/issues/" + encodeURIComponent(taskId);
++    const controller = new AbortController();
++    const timer = setTimeout(() => controller.abort(), 4000);
++    let issue;
++    try {
++        const res = await fetch(url, {
++            method: "GET",
++            headers: { "authorization": "Bearer " + authToken },
++            signal: controller.signal,
++        });
++        if (!res.ok) {
++            try {
++                await fetch(paperclipApiUrl + "/issues/" + encodeURIComponent(taskId) + "/comments", {
++                    method: "POST",
++                    headers: {
++                        "content-type": "application/json",
++                        "authorization": "Bearer " + authToken,
++                    },
++                    body: JSON.stringify({ body: "[hermes-adapter] no se pudo obtener taskBody - Paperclip API status " + res.status }),
++                });
++            }
++            catch { /* non-fatal */ }
++            return { error: "Paperclip API " + res.status + " for " + taskId };
++        }
++        issue = await res.json();
++    }
++    catch (e) {
++        try {
++            await fetch(paperclipApiUrl + "/issues/" + encodeURIComponent(taskId) + "/comments", {
++                method: "POST",
++                headers: {
++                    "content-type": "application/json",
++                    "authorization": "Bearer " + authToken,
++                },
++                body: JSON.stringify({ body: "[hermes-adapter] no se pudo obtener taskBody - Paperclip API no respondio" }),
++            });
++        }
++        catch { /* non-fatal */ }
++        return { error: "Paperclip API unreachable: " + (e && e.message ? e.message : "unknown") };
++    }
++    finally {
++        clearTimeout(timer);
++    }
++    const title = (issue && typeof issue.title === "string") ? issue.title : "";
++    const body = (issue && typeof issue.description === "string") ? issue.description : "";
++    if (!title && !body) {
++        return { error: "Issue " + taskId + " sin contenido (title/body vacios)" };
++    }
++    return { taskTitle: title, taskBody: body };
++}
++
+@@ -100,5 +164,14 @@ function buildPrompt(ctx, config) {
+-    const taskId = cfgString(ctx.config?.taskId);
+-    const taskTitle = cfgString(ctx.config?.taskTitle) || "";
+-    const taskBody = cfgString(ctx.config?.taskBody) || "";
+-    const commentId = cfgString(ctx.config?.commentId) || "";
+-    const wakeReason = cfgString(ctx.config?.wakeReason) || "";
++    // patch 24-Jun (REG-12 v2): ctx.context takes priority, ctx.config is fallback.
++    const taskId = cfgString(ctx.context?.taskId) || cfgString(ctx.config?.taskId);
++    let taskTitle = cfgString(ctx.context?.paperclipWake?.issue?.title)
++                 || cfgString(ctx.context?.paperclipIssue?.title)
++                 || cfgString(ctx.config?.taskTitle) || "";
++    let taskBody = cfgString(ctx.context?.paperclipIssue?.description)
++                || cfgString(ctx.context?.taskBody)
++                || cfgString(ctx.config?.taskBody) || "";
++    const rawCommentIds = ctx.context?.paperclipWake?.commentIds;
++    const firstCommentId = Array.isArray(rawCommentIds) && rawCommentIds.length > 0 ? rawCommentIds[0] : undefined;
++    const commentId = cfgString(firstCommentId)
++                   || cfgString(ctx.context?.commentId)
++                   || cfgString(ctx.config?.commentId) || "";
++    const wakeReason = cfgString(ctx.context?.wakeReason) || cfgString(ctx.config?.wakeReason) || "";
+@@ -284,0 +358,31 @@ export async function execute(ctx) {
++    // patch 24-Jun (REG-12 v2): enrich taskTitle/taskBody from API if ctx.context is empty.
++    // Aborts with errorCode="task_body_unavailable" on failure (no silent empty prompt).
++    const ctxTaskId = cfgString(ctx.context?.taskId) || cfgString(ctx.config?.taskId);
++    const ctxTaskTitle = cfgString(ctx.context?.paperclipWake?.issue?.title)
++                      || cfgString(ctx.context?.paperclipIssue?.title)
++                      || cfgString(ctx.config?.taskTitle);
++    const ctxTaskBody = cfgString(ctx.context?.paperclipIssue?.description)
++                     || cfgString(ctx.context?.taskBody)
++                     || cfgString(ctx.config?.taskBody);
++    if (ctxTaskId && (!ctxTaskTitle || !ctxTaskBody)) {
++        const enriched = await enrichTaskFromPaperclip(ctx, config, ctxTaskId);
++        if (enriched && enriched.error) {
++            await ctx.onLog("stdout", `[hermes] Aborting: ${enriched.error}\n`);
++            return {
++                exitCode: 1,
++                signal: null,
++                timedOut: false,
++                provider: resolvedProvider,
++                model,
++                errorMessage: enriched.error,
++                errorCode: "task_body_unavailable",
++            };
++        }
++        if (enriched) {
++            // Inject enriched fields into ctx.context so buildPrompt picks them up.
++            ctx.context = ctx.context || {};
++            ctx.context.paperclipIssue = ctx.context.paperclipIssue || {};
++            if (!ctxTaskTitle) ctx.context.paperclipIssue.title = enriched.taskTitle;
++            if (!ctxTaskBody) ctx.context.paperclipIssue.description = enriched.taskBody;
++        }
++    }
+@@ -337 +441 @@ export async function execute(ctx) {
+-    const taskId = cfgString(ctx.config?.taskId);
++    const taskId = cfgString(ctx.context?.taskId) || cfgString(ctx.config?.taskId);
